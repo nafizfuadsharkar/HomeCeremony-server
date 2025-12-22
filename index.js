@@ -174,6 +174,7 @@ async function run() {
       res.send(result);
     });
 
+    // decorator for decor
     app.get("/decors/decorator", async (req, res) => {
       const { decoratorEmail, bookingStatus } = req.query;
       const query = {};
