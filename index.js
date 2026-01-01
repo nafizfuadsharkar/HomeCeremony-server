@@ -11,8 +11,9 @@ const crypto = require("crypto");
 
 const admin = require("firebase-admin");
 
-
-const decoded = Buffer.from(process.env.FB_SERVICE_KEY, 'base64').toString('utf8')
+const decoded = Buffer.from(process.env.FB_SERVICE_KEY, "base64").toString(
+  "utf8"
+);
 const serviceAccount = JSON.parse(decoded);
 
 admin.initializeApp({
@@ -63,7 +64,7 @@ const client = new MongoClient(uri, {
 async function run() {
   try {
     // Connect the client to the server	(optional starting in v4.7)
-    await client.connect();
+    // await client.connect();
 
     const db = client.db("HomeCere_db");
     const decorsCollection = db.collection("decors");
@@ -71,6 +72,7 @@ async function run() {
     const userCollection = db.collection("users");
     const decoratorsCollection = db.collection("decorators");
     const trackingsCollection = db.collection("trackings");
+    const bookingsCollection = db.collection("bookings");
 
     const verifyAdmin = async (req, res, next) => {
       const email = req.decoded_email;
@@ -117,6 +119,13 @@ async function run() {
       res.send(result);
     });
 
+    // Get single user profile by email
+    app.get("/users/profile/:email", async (req, res) => {
+      const email = req.params.email;
+      const user = await userCollection.findOne({ email });
+      res.send(user);
+    });
+
     app.get("/users/:id", async (req, res) => {});
 
     app.get("/users/:email/role", async (req, res) => {
@@ -157,6 +166,62 @@ async function run() {
       }
     );
 
+    // booking apis
+    app.post("/bookings", async (req, res) => {
+      try {
+        const booking = req.body;
+
+        booking.bookingStatus = "pending";
+        booking.createdAt = new Date();
+
+        const result = await bookingsCollection.insertOne(booking);
+        res.send(result);
+      } catch (error) {
+        console.error(error);
+        res.status(500).send({ message: "Booking failed" });
+      }
+    });
+
+    app.get("/bookings", async (req, res) => {
+      const email = req.query.email;
+
+      if (!email) {
+        return res.status(400).send({ message: "email required" });
+      }
+
+      const query = { userEmail: email };
+      const result = await bookingsCollection
+        .find(query)
+        .sort({ createdAt: -1 })
+        .toArray();
+
+      res.send(result);
+    });
+
+    app.patch("/bookings/:id", async (req, res) => {
+      const id = req.params.id;
+      const { bookingDate, location } = req.body;
+
+      const query = { _id: new ObjectId(id) };
+      const updateDoc = {
+        $set: {
+          bookingDate,
+          location,
+        },
+      };
+
+      const result = await bookingsCollection.updateOne(query, updateDoc);
+      res.send(result);
+    });
+
+    app.delete("/bookings/:id", async (req, res) => {
+      const id = req.params.id;
+      const query = { _id: new ObjectId(id) };
+
+      const result = await bookingsCollection.deleteOne(query);
+      res.send(result);
+    });
+
     // decor api
     app.get("/decors", async (req, res) => {
       const query = {};
@@ -171,6 +236,133 @@ async function run() {
 
       const cursor = decorsCollection.find(query, options);
       const result = await cursor.toArray();
+      res.send(result);
+    });
+
+    app.get("/bookings/admin", async (req, res) => {
+      const result = await bookingsCollection
+        .find({})
+        .sort({ createdAt: -1 })
+        .toArray();
+
+      res.send(result);
+    });
+
+    // Admin analytics
+    app.get("/admin/analytics", async (req, res) => {
+      const revenue = await bookingsCollection
+        .aggregate([
+          { $match: { paymentStatus: "paid" } },
+          {
+            $group: {
+              _id: null,
+              totalRevenue: { $sum: "$price" },
+              totalBookings: { $sum: 1 },
+            },
+          },
+        ])
+        .toArray();
+
+      const bookingByStatus = await bookingsCollection
+        .aggregate([
+          {
+            $group: {
+              _id: "$bookingStatus",
+              count: { $sum: 1 },
+            },
+          },
+        ])
+        .toArray();
+
+      res.send({
+        revenue: revenue[0] || {},
+        bookingByStatus,
+      });
+    });
+    app.patch("/bookings/assign/:id", async (req, res) => {
+      try {
+        const bookingId = req.params.id;
+        const { decoratorId, decoratorName, decoratorEmail, trackingId } =
+          req.body;
+
+        // 1️⃣ Update booking
+        await bookingsCollection.updateOne(
+          { _id: new ObjectId(bookingId) },
+          {
+            $set: {
+              decoratorId,
+              decoratorName,
+              decoratorEmail,
+              bookingStatus: "decorator_assigned",
+            },
+          }
+        );
+
+        // 2️⃣ Update corresponding decor so decorator sees it
+        const booking = await bookingsCollection.findOne({
+          _id: new ObjectId(bookingId),
+        });
+
+        await decorsCollection.updateOne(
+          { _id: new ObjectId(booking.serviceId) }, // link to decor _id
+          {
+            $set: {
+              decoratorId,
+              decoratorName,
+              decoratorEmail,
+              bookingStatus: "decorator_assigned",
+            },
+          }
+        );
+
+        // 3️⃣ Log tracking
+        await logTracking(trackingId, "decorator_assigned");
+
+        res.send({ success: true });
+      } catch (err) {
+        console.error(err);
+        res.status(500).send({ message: "Assign failed" });
+      }
+    });
+
+    // Revenue per decorator
+    app.get("/admin/revenue/decorators", async (req, res) => {
+      const pipeline = [
+        {
+          $match: { paymentStatus: "paid" },
+        },
+        {
+          $group: {
+            _id: "$decoratorEmail",
+            totalRevenue: { $sum: "$price" },
+            totalBookings: { $sum: 1 },
+          },
+        },
+        {
+          $lookup: {
+            from: "decorators",
+            localField: "_id",
+            foreignField: "email",
+            as: "decorator",
+          },
+        },
+        {
+          $unwind: {
+            path: "$decorator",
+            preserveNullAndEmptyArrays: true,
+          },
+        },
+        {
+          $project: {
+            decoratorEmail: "$_id",
+            decoratorName: "$decorator.name",
+            totalRevenue: 1,
+            totalBookings: 1,
+          },
+        },
+      ];
+
+      const result = await bookingsCollection.aggregate(pipeline).toArray();
       res.send(result);
     });
 
@@ -260,16 +452,16 @@ async function run() {
       const result = await decorsCollection.updateOne(query, updatedDoc);
 
       // update decorator information
-      const decoratorQuery = { _id: new ObjectId(decoratorId) };
-      const decoratorUpdatedDoc = {
-        $set: {
-          workStatus: "in_process",
-        },
-      };
-      const decoratorResult = await decoratorsCollection.updateOne(
-        decoratorQuery,
-        decoratorUpdatedDoc
-      );
+      // const decoratorQuery = { _id: new ObjectId(decoratorId) };
+      // const decoratorUpdatedDoc = {
+      //   $set: {
+      //     workStatus: "in_process",
+      //   },
+      // };
+      // const decoratorResult = await decoratorsCollection.updateOne(
+      //   decoratorQuery,
+      //   decoratorUpdatedDoc
+      // );
 
       //log
       logTracking(trackingId, "decorator_assigned");
@@ -287,19 +479,19 @@ async function run() {
         },
       };
 
-      if (bookingStatus === "decor_booked") {
-        // update decorator information
-        const decoratorQuery = { _id: new ObjectId(decoratorId) };
-        const decoratorUpdatedDoc = {
-          $set: {
-            workStatus: "available",
-          },
-        };
-        const decoratorResult = await decoratorsCollection.updateOne(
-          decoratorQuery,
-          decoratorUpdatedDoc
-        );
-      }
+      // if (bookingStatus === "decor_booked") {
+      //   // update decorator information
+      //   const decoratorQuery = { _id: new ObjectId(decoratorId) };
+      //   const decoratorUpdatedDoc = {
+      //     $set: {
+      //       workStatus: "available",
+      //     },
+      //   };
+      //   const decoratorResult = await decoratorsCollection.updateOne(
+      //     decoratorQuery,
+      //     decoratorUpdatedDoc
+      //   );
+      // }
 
       const result = await decorsCollection.updateOne(query, updatedDoc);
       // log tracking
@@ -418,6 +610,29 @@ async function run() {
         };
 
         if (session.payment_status === "paid") {
+          // update decor
+          await decorsCollection.updateOne(
+            { _id: new ObjectId(session.metadata.decorId) },
+            {
+              $set: {
+                paymentStatus: "paid",
+                bookingStatus: "pending-booking",
+                trackingId,
+              },
+            }
+          );
+
+          // ✅ UPDATE BOOKING ALSO
+          await bookingsCollection.updateOne(
+            { serviceId: session.metadata.decorId },
+            {
+              $set: {
+                paymentStatus: "paid",
+                transactionId: session.payment_intent,
+                paidAt: new Date(),
+              },
+            }
+          );
           const resultPayment = await paymentCollection.insertOne(payment);
 
           logTracking(trackingId, "Paid for booking");
@@ -455,73 +670,65 @@ async function run() {
 
     // decorators related apis
     app.get("/decorators", async (req, res) => {
-      const { status, district, workStatus } = req.query;
+      const { status, district } = req.query;
       const query = {};
 
-      if (status) {
-        query.status = status;
-      }
-      if (district) {
-        query.district = district;
-      }
-      if (workStatus) {
-        query.workStatus = workStatus;
-      }
-      const cursor = decoratorsCollection.find(query);
-      const result = await cursor.toArray();
+      if (status) query.status = status;
+      if (district) query.district = district;
+
+      const result = await decoratorsCollection.find(query).toArray();
       res.send(result);
     });
 
-    app.get('/decorators/booking-per-day', async (req, res) => {
-            const email = req.query.email;
-            // aggregate on decor
-            const pipeline = [
-                {
-                    $match: {
-                        decoratorEmail: email,
-                        bookingStatus: "decor_booked"
-                    }
-                },
-                {
-                    $lookup: {
-                        from: "trackings",
-                        localField: "trackingId",
-                        foreignField: "trackingId",
-                        as: "decor_trackings"
-                    }
-                },
-                {
-                    $unwind: "$decor_trackings"
-                },
-                {
-                    $match: {
-                        "decor_trackings.status": "decor_booked"
-                    }
-                },
-                {
-                    // convert timestamp to YYYY-MM-DD string
-                    $addFields: {
-                        bookingDay: {
-                            $dateToString: {
-                                format: "%Y-%m-%d",
-                                date: "$decor_trackings.createdAt"
-                            }
-                        }
-                    }
-                },
-                {
-                    // group by date
-                    $group: {
-                        _id: "$bookingDay",
-                        bookedCount: { $sum: 1 }
-                    }
-                }
-            ];
+    app.get("/decorators/booking-per-day", async (req, res) => {
+      const email = req.query.email;
+      // aggregate on decor
+      const pipeline = [
+        {
+          $match: {
+            decoratorEmail: email,
+            bookingStatus: "decor_booked",
+          },
+        },
+        {
+          $lookup: {
+            from: "trackings",
+            localField: "trackingId",
+            foreignField: "trackingId",
+            as: "decor_trackings",
+          },
+        },
+        {
+          $unwind: "$decor_trackings",
+        },
+        {
+          $match: {
+            "decor_trackings.status": "decor_booked",
+          },
+        },
+        {
+          // convert timestamp to YYYY-MM-DD string
+          $addFields: {
+            bookingDay: {
+              $dateToString: {
+                format: "%Y-%m-%d",
+                date: "$decor_trackings.createdAt",
+              },
+            },
+          },
+        },
+        {
+          // group by date
+          $group: {
+            _id: "$bookingDay",
+            bookedCount: { $sum: 1 },
+          },
+        },
+      ];
 
-            const result = await decorsCollection.aggregate(pipeline).toArray();
-            res.send(result);
-        })
-
+      const result = await decorsCollection.aggregate(pipeline).toArray();
+      res.send(result);
+    });
 
     app.post("/decorators", async (req, res) => {
       const decorator = req.body;
@@ -537,35 +744,89 @@ async function run() {
       verifyFBToken,
       verifyAdmin,
       async (req, res) => {
-        const status = req.body.status;
         const id = req.params.id;
+
+        const { name, email, region, district, address, nid, status } =
+          req.body;
+
         const query = { _id: new ObjectId(id) };
+
         const updatedDoc = {
           $set: {
-            status: status,
-            workStatus: "available",
+            name,
+            email,
+            region,
+            district,
+            address,
+            nid,
+            status,
+            workStatus: status === "approved" ? "available" : "inactive",
           },
         };
 
         const result = await decoratorsCollection.updateOne(query, updatedDoc);
 
+        // if approved → make user a decorator
         if (status === "approved") {
-          const email = req.body.email;
-          const userQuery = { email };
-          const updateUser = {
-            $set: {
-              role: "decorator",
-            },
-          };
-          const userResult = await userCollection.updateOne(
-            userQuery,
-            updateUser
+          await userCollection.updateOne(
+            { email },
+            { $set: { role: "decorator" } }
           );
         }
 
         res.send(result);
       }
     );
+
+    app.delete(
+      "/decorators/:id",
+      verifyFBToken,
+      verifyAdmin,
+      async (req, res) => {
+        const id = req.params.id;
+        const query = { _id: new ObjectId(id) };
+
+        const result = await decoratorsCollection.deleteOne(query);
+        res.send(result);
+      }
+    );
+
+    // Decorator dashboard - assigned tasks
+    app.get("/decorator/tasks", verifyFBToken, async (req, res) => {
+      const email = req.query.email;
+
+      if (email !== req.decoded_email) {
+        return res.status(403).send({ message: "forbidden" });
+      }
+
+      const result = await decorsCollection
+        .find({
+          decoratorEmail: email,
+          bookingStatus: { $in: ["decorator_assigned", "in_progress"] },
+        })
+        .sort({ createdAt: -1 })
+        .toArray();
+
+      res.send(result);
+    });
+    app.get("/decorator/earnings", verifyFBToken, async (req, res) => {
+      const email = req.query.email;
+
+      if (email !== req.decoded_email) {
+        return res.status(403).send({ message: "forbidden" });
+      }
+
+      const result = await decorsCollection
+        .find({
+          decoratorEmail: email,
+          bookingStatus: "decor_booked",
+          paymentStatus: "paid",
+        })
+        .sort({ createdAt: -1 })
+        .toArray();
+
+      res.send(result);
+    });
 
     // tracking related apis
     app.get("/track/:trackingId/logs", async (req, res) => {
@@ -575,7 +836,7 @@ async function run() {
       res.send(result);
     });
 
-    await client.db("admin").command({ ping: 1 });
+    // await client.db("admin").command({ ping: 1 });
     // console.log(
     //   "Pinged your deployment. You successfully connected to MongoDB!"
     // );
@@ -587,7 +848,7 @@ async function run() {
 run().catch(console.dir);
 
 app.get("/", (req, res) => {
-  res.send("zap is shifting shifting!");
+  res.send("Decoration sending!");
 });
 
 app.listen(port, () => {
