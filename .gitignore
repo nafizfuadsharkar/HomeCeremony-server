@@ -1,3 +1,5 @@
 node_modules
-.end 
+.env
 .vercel
+*.json
+firebase-adminsdk*.json
