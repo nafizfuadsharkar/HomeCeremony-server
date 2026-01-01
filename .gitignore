@@ -3,3 +3,5 @@ node_modules
 .vercel
 *.json
 firebase-adminsdk*.json
+smartcere-firebase-adminsdk-fbsvc-b94cef178f.json
+keyConverted.js
